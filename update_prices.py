@@ -8,8 +8,10 @@ How a monthly update happens
   1. Bahrain's Fuel Price Committee announces new prices around the 1st of
      each month. They take effect on the 2nd.
   2. On the 1st to 5th of the month this script reads several news sites.
-     It publishes only when at least two different sites agree on all four
-     prices. One site alone is never trusted.
+     It looks for the month's article in three ways: addresses that follow
+     a fixed pattern, the search feeds of news sites, and the front pages
+     of news sites. It publishes only when at least two different sites
+     agree on all four prices. One site alone is never trusted.
   3. If the sites cannot be read or do not agree, nothing changes. From the
      3rd of the month the workflow opens a GitHub issue, which emails you.
   4. You can always publish by hand: Actions tab, "Update Fuel Prices",
@@ -31,6 +33,7 @@ import sys
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 try:
     from zoneinfo import ZoneInfo
@@ -61,6 +64,8 @@ MONTHS = ["january", "february", "march", "april", "may", "june", "july",
 
 # Article addresses that follow a fixed pattern each month.
 TEMPLATE_SOURCES = [
+    "https://www.newsofbahrain.com/en/article/bahrain-announces-fuel-prices-for-{month}",
+    "https://starvisionnews.com/fuel-price-committee-approves-fuel-prices-in-bahrain-for-{month}/",
     "https://www.bizbahrain.com/fuel-price-committee-approves-fuel-prices-in-bahrain-for-{month}/",
     "https://www.gulf-insider.com/bahrain-fuel-prices-{month}-{year}/",
     "https://www.bahrain-confidential.com/bahrain-fuel-prices-{month}-{year}/",
@@ -75,7 +80,30 @@ SEARCH_QUERIES = [
     "Bahrain fuel prices {Month} {year}",
     "Fuel Price Committee Bahrain {Month}",
 ]
-MAX_DISCOVERED_ARTICLES = 8
+MAX_DISCOVERED_ARTICLES = 12
+
+# Search feeds of Bahrain news sites. Each lists the site's own articles
+# about fuel prices with the day they were published.
+SITE_FEEDS = [
+    "https://starvisionnews.com/?s=fuel+prices&feed=rss2",
+    "https://www.bizbahrain.com/?s=fuel+prices&feed=rss2",
+    "https://www.bahrain-confidential.com/?s=fuel+prices&feed=rss2",
+]
+
+# Pages that list a site's newest articles. Links whose address talks
+# about fuel prices are read as well.
+LISTING_PAGES = [
+    "https://www.tradearabia.com/categories/OGN",
+    "https://www.tradearabia.com/categories/OGN/2",
+    "https://www.tradearabia.com/categories/OGN/3",
+    "https://www.gdnonline.com/",
+    "https://www.newsofbahrain.com/bahrain",
+]
+
+# An article counts for the month when it was published from this many
+# days before the 1st. Announcements come out on the last days of the
+# month before or on the 1st or 2nd.
+EARLY_DAYS = 4
 
 USER_AGENT = "Mozilla/5.0 (compatible; BanzeenPriceBot/1.0)"
 
@@ -149,10 +177,49 @@ def extract_prices(text):
     return found
 
 
+def published_date(raw_html):
+    """The day an article says it was published, or None when it does not say.
+
+    Most news sites put this in the page for search engines, as
+    article:published_time or datePublished.
+    """
+    patterns = [
+        r'(?i)property=["\']article:published_time["\'][^>]*content=["\'](\d{4}-\d{2}-\d{2})',
+        r'(?i)content=["\'](\d{4}-\d{2}-\d{2})[^"\']*["\'][^>]*property=["\']article:published_time["\']',
+        r'(?i)"datePublished"\s*:\s*"(\d{4}-\d{2}-\d{2})',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, raw_html)
+        if match:
+            try:
+                return date.fromisoformat(match.group(1))
+            except ValueError:
+                continue
+    return None
+
+
+def in_month_window(day, month_start, today):
+    """True when an article from `day` can be about the target month."""
+    return month_start - timedelta(days=EARLY_DAYS) <= day <= today + timedelta(days=1)
+
+
 def mentions_month(text, month_index, year):
-    """True when the article talks about the target month and year."""
+    """True when the article is about the target month's prices.
+
+    The month name alone is not enough, because every page shows today's
+    date somewhere. The article has to say it the way the news does:
+    "fuel prices for November", "November fuel prices" or
+    "fuel prices November 2026".
+    """
     name = MONTHS[month_index - 1]
-    return name in text and str(year) in text and "bahrain" in text
+    if str(year) not in text or "bahrain" not in text:
+        return False
+    phrases = [
+        rf"\bfor\s+(?:the\s+month\s+of\s+)?{name}\b",
+        rf"\b{name}\s+(?:{year}\s+)?fuel\s+prices?\b",
+        rf"\bfuel\s+prices?\s+(?:in\s+bahrain\s+)?{name}\b",
+    ]
+    return any(re.search(phrase, text) for phrase in phrases)
 
 
 # ---------------------------------------------------------------------------
@@ -205,11 +272,82 @@ def discover_articles(month_index, year):
     return links[:MAX_DISCOVERED_ARTICLES]
 
 
-def scrape_month(month_index, year, current_prices):
+def feed_date(item_xml):
+    """The pubDate of one feed item as a date, or None."""
+    match = re.search(r"(?s)<pubDate>(.*?)</pubDate>", item_xml)
+    if not match:
+        return None
+    try:
+        return parsedate_to_datetime(match.group(1).strip()).date()
+    except (TypeError, ValueError):
+        return None
+
+
+def about_fuel_prices(words):
+    words = words.lower()
+    return ("fuel" in words or "petrol" in words) and "price" in words
+
+
+def links_from_feed(body, month_start, today):
+    """Fuel price articles in a site's search feed, published this month."""
+    links = []
+    for item in re.findall(r"(?s)<item>(.*?)</item>", body):
+        title = re.search(r"(?s)<title>(.*?)</title>", item)
+        link = re.search(r"(?s)<link>(.*?)</link>", item)
+        if not title or not link:
+            continue
+        title_text = html.unescape(re.sub(r"<!\[CDATA\[|\]\]>", "", title.group(1)))
+        if not about_fuel_prices(title_text):
+            continue
+        day = feed_date(item)
+        if day is None or not in_month_window(day, month_start, today):
+            continue
+        href = html.unescape(link.group(1).strip())
+        if href not in links:
+            links.append(href)
+    return links
+
+
+def links_from_listing(body, page_url):
+    """Links on a news front page whose address is about fuel prices."""
+    links = []
+    for href in re.findall(r'(?i)href=["\']([^"\'#]+)["\']', body):
+        if not about_fuel_prices(urllib.parse.unquote(href).replace("-", " ")):
+            continue
+        full = urllib.parse.urljoin(page_url, html.unescape(href))
+        if full.startswith("http") and full not in links:
+            links.append(full)
+    return links
+
+
+def discover_from_sites(month_start, today):
+    """Article links found on the news sites themselves."""
+    links = []
+    for url in SITE_FEEDS:
+        try:
+            _, body = fetch(url)
+        except Exception as error:
+            log(f"{domain_of(url)}: feed could not be read ({error})")
+            continue
+        links += [l for l in links_from_feed(body, month_start, today) if l not in links]
+    for url in LISTING_PAGES:
+        try:
+            _, body = fetch(url)
+        except Exception as error:
+            log(f"{domain_of(url)}: front page could not be read ({error})")
+            continue
+        links += [l for l in links_from_listing(body, url) if l not in links]
+    return links[:MAX_DISCOVERED_ARTICLES]
+
+
+def scrape_month(month_index, year, current_prices, today=None):
     """Prices for the month when at least two different sites agree."""
     month_name = MONTHS[month_index - 1]
+    month_start = date(year, month_index, 1)
+    today = today or datetime.now(BAHRAIN).date()
     urls = [u.format(month=month_name, year=year) for u in TEMPLATE_SOURCES]
-    for link in discover_articles(month_index, year):
+    found = discover_from_sites(month_start, today) + discover_articles(month_index, year)
+    for link in found:
         if link not in urls:
             urls.append(link)
 
@@ -222,6 +360,10 @@ def scrape_month(month_index, year, current_prices):
             final_url, body = fetch(url)
         except Exception as error:
             log(f"{domain}: could not read ({error})")
+            continue
+        published = published_date(body)
+        if published and not in_month_window(published, month_start, today):
+            log(f"{domain}: article is from {published}, not this month")
             continue
         text = page_text(body)
         if not mentions_month(text, month_index, year):
@@ -411,7 +553,7 @@ def main():
         print(f"Already up to date for {target:%B %Y} (effective {effective_now}).")
         return
 
-    prices, confirmed_by = scrape_month(target.month, target.year, prices_now)
+    prices, confirmed_by = scrape_month(target.month, target.year, prices_now, today)
     if prices:
         effective = target.replace(day=2).isoformat()
         publish(prices, effective, "auto", history)

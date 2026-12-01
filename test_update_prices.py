@@ -93,10 +93,119 @@ class Checks(unittest.TestCase):
         self.assertTrue(up.mentions_month(text, 9, 2026))
         self.assertFalse(up.mentions_month(text, 10, 2026))
 
+    def test_todays_date_on_the_page_is_not_enough(self):
+        # An October article read in November. The page header shows today's date.
+        text = up.page_text("Thursday, November 5, 2026. Bahrain fuel prices for October: "
+                            "Jayyid (91): BD0.235")
+        self.assertFalse(up.mentions_month(text, 11, 2026))
+        self.assertTrue(up.mentions_month(text, 10, 2026))
+
+    def test_other_ways_to_name_the_month(self):
+        # TradeArabia and Gulf Insider headlines, 2026
+        july = up.page_text("Bahrain announces July fuel prices. Manama, 2 Jul 2026")
+        self.assertTrue(up.mentions_month(july, 7, 2026))
+        june = up.page_text("Bahrain Fuel Prices June 2026")
+        self.assertTrue(up.mentions_month(june, 6, 2026))
+
     def test_large_jump_is_rejected(self):
         self.assertTrue(up.plausible_change(JULY, SEPTEMBER))
         doubled = {k: round(v * 2, 3) for k, v in SEPTEMBER.items()}
         self.assertFalse(up.plausible_change(SEPTEMBER, doubled))
+
+
+class FindingArticles(unittest.TestCase):
+
+    START = up.date(2026, 11, 1)
+    TODAY = up.date(2026, 11, 3)
+
+    def test_feed_keeps_only_this_months_fuel_articles(self):
+        # The shape of a news site's search feed
+        feed = (
+            "<rss><channel>"
+            "<item><title>Fuel Price Committee approves fuel prices in Bahrain for November</title>"
+            "<link>https://example.com/fuel-november/</link>"
+            "<pubDate>Sun, 01 Nov 2026 17:46:10 +0000</pubDate></item>"
+            "<item><title>Fuel Price Committee approves fuel prices in Bahrain for October</title>"
+            "<link>https://example.com/fuel-october/</link>"
+            "<pubDate>Thu, 01 Oct 2026 17:46:10 +0000</pubDate></item>"
+            "<item><title>New car showroom opens</title>"
+            "<link>https://example.com/showroom/</link>"
+            "<pubDate>Mon, 02 Nov 2026 09:00:00 +0000</pubDate></item>"
+            "</channel></rss>")
+        self.assertEqual(up.links_from_feed(feed, self.START, self.TODAY),
+                         ["https://example.com/fuel-november/"])
+
+    def test_front_page_links_about_fuel_prices(self):
+        page = ('<a href="/News/489025/Bahrain-announces-fuel-prices-for-November">x</a>'
+                '<a href="/News/489599/Company-opens-new-office">y</a>'
+                '<a href="https://example.com/Details/1/Fuel-prices-for-November-announced-">z</a>')
+        self.assertEqual(
+            up.links_from_listing(page, "https://www.tradearabia.com/categories/OGN"),
+            ["https://www.tradearabia.com/News/489025/Bahrain-announces-fuel-prices-for-November",
+             "https://example.com/Details/1/Fuel-prices-for-November-announced-"])
+
+    def test_published_date_is_read_from_the_page(self):
+        page = '<meta property="article:published_time" content="2026-10-01T17:46:10+00:00" />'
+        self.assertEqual(up.published_date(page), up.date(2026, 10, 1))
+        self.assertEqual(up.published_date('{"datePublished": "2026-11-02T08:00:00Z"}'),
+                         up.date(2026, 11, 2))
+        self.assertIsNone(up.published_date("<p>No date here</p>"))
+
+    def test_old_articles_are_outside_the_month(self):
+        self.assertTrue(up.in_month_window(up.date(2026, 10, 30), self.START, self.TODAY))
+        self.assertTrue(up.in_month_window(up.date(2026, 11, 2), self.START, self.TODAY))
+        self.assertFalse(up.in_month_window(up.date(2026, 10, 1), self.START, self.TODAY))
+
+
+class WholeMonth(unittest.TestCase):
+    """The full check with made up web pages instead of the internet."""
+
+    NOVEMBER = {"jayyid91": 0.235, "mumtaz95": 0.277, "super98": 0.410, "diesel": 0.260}
+
+    def setUp(self):
+        self.real_fetch = up.fetch
+        self.pages = {}
+
+        def fake_fetch(url, timeout=20):
+            if url not in self.pages:
+                raise OSError("HTTP Error 404: Not Found")
+            return url, self.pages[url]
+        up.fetch = fake_fetch
+
+    def tearDown(self):
+        up.fetch = self.real_fetch
+
+    def article(self, month, prices, published):
+        return (f'<meta property="article:published_time" content="{published}T08:00:00+03:00">'
+                f"<h1>Bahrain announces fuel prices for {month}</h1><p>2026</p>"
+                f"Jayyid (91): BD{prices['jayyid91']:.3f}, Mumtaz (95): BD{prices['mumtaz95']:.3f}, "
+                f"Super (98): BD{prices['super98']:.3f}, Diesel: BD{prices['diesel']:.3f}")
+
+    def test_two_sites_agree(self):
+        self.pages["https://www.newsofbahrain.com/en/article/bahrain-announces-fuel-prices-for-november"] = \
+            self.article("November", self.NOVEMBER, "2026-11-02")
+        self.pages["https://www.tradearabia.com/categories/OGN"] = \
+            '<a href="/News/489025/Bahrain-announces-fuel-prices-for-November">Fuel</a>'
+        self.pages["https://www.tradearabia.com/News/489025/Bahrain-announces-fuel-prices-for-November"] = \
+            self.article("November", self.NOVEMBER, "2026-11-02")
+        prices, sites = up.scrape_month(11, 2026, self.NOVEMBER, up.date(2026, 11, 3))
+        self.assertEqual(prices, self.NOVEMBER)
+        self.assertEqual(sites, ["newsofbahrain.com", "tradearabia.com"])
+
+    def test_one_site_is_not_enough(self):
+        self.pages["https://www.newsofbahrain.com/en/article/bahrain-announces-fuel-prices-for-november"] = \
+            self.article("November", self.NOVEMBER, "2026-11-02")
+        prices, sites = up.scrape_month(11, 2026, self.NOVEMBER, up.date(2026, 11, 3))
+        self.assertIsNone(prices)
+
+    def test_last_months_articles_are_ignored(self):
+        old = {"jayyid91": 0.225, "mumtaz95": 0.247, "super98": 0.380, "diesel": 0.229}
+        self.pages["https://www.newsofbahrain.com/en/article/bahrain-announces-fuel-prices-for-november"] = \
+            self.article("November", old, "2025-11-02")
+        self.pages["https://starvisionnews.com/fuel-price-committee-approves-fuel-prices-in-bahrain-for-november/"] = \
+            self.article("November", old, "2025-11-01")
+        prices, sites = up.scrape_month(11, 2026, self.NOVEMBER, up.date(2026, 11, 3))
+        self.assertIsNone(prices)
 
 
 class ManualForm(unittest.TestCase):
