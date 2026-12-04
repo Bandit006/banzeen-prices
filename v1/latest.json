@@ -2,26 +2,26 @@
   "apiVersion": 1,
   "country": "BH",
   "currency": "BHD",
-  "effectiveDate": "2026-11-02",
-  "updatedAt": "2026-12-01T18:09:44Z",
+  "effectiveDate": "2026-12-02",
+  "updatedAt": "2026-12-04T13:48:42Z",
   "source": "manual",
   "disclaimer": "Unofficial feed compiled from public announcements by Bahrain's Fuel Price Committee. Not affiliated with any authority.",
   "prices": [
     {
       "fuelType": "jayyid91",
-      "pricePerLiter": 0.235
+      "pricePerLiter": 0.218
     },
     {
       "fuelType": "mumtaz95",
-      "pricePerLiter": 0.277
+      "pricePerLiter": 0.238
     },
     {
       "fuelType": "super98",
-      "pricePerLiter": 0.41
+      "pricePerLiter": 0.378
     },
     {
       "fuelType": "diesel",
-      "pricePerLiter": 0.26
+      "pricePerLiter": 0.245
     }
   ],
   "history": [
@@ -133,6 +133,16 @@
         "mumtaz95": 0.277,
         "super98": 0.41,
         "diesel": 0.26
+      }
+    },
+    {
+      "month": "2026-12",
+      "effectiveDate": "2026-12-02",
+      "prices": {
+        "jayyid91": 0.218,
+        "mumtaz95": 0.238,
+        "super98": 0.378,
+        "diesel": 0.245
       }
     }
   ]
